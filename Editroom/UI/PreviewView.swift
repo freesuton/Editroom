@@ -91,13 +91,25 @@ struct PreviewSurfaceView: NSViewRepresentable {
     func updateNSView(_ nsView: PreviewSurface, context: Context) {}
 }
 
+private enum ViewerZoom {
+    static let range = 1...400
+
+    static func percent(_ value: Double) -> Int {
+        Int(min(max(Double(range.lowerBound), value.rounded()), Double(range.upperBound)))
+    }
+}
+
 struct PreviewView: View {
     @ObservedObject var model: EditorModel
     @ObservedObject var source: SourcePreviewState
+    @Environment(\.displayScale) private var displayScale
     @State private var moveStart: (x: Double, y: Double)?
     @State private var moveEditStart: (x: Bool, y: Bool) = (false, false)
-    /// Viewer magnification; nil fits the frame to the space available.
-    @State private var zoom: Double?
+    /// The percentage of the project's native resolution shown in the viewer. Nil fits the available space.
+    @State private var zoom: Int?
+    @GestureState private var pinchZoom: Int?
+
+    private static let inset: CGFloat = 16
 
     init(model: EditorModel) {
         self.model = model
@@ -120,33 +132,55 @@ struct PreviewView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            GeometryReader { geo in
-                let aspect = model.project.aspect
-                let fit = min(geo.size.width, geo.size.height * aspect)
-                // 100% is one frame pixel per screen pixel.
-                let scale = NSScreen.main?.backingScaleFactor ?? 2
-                let w = zoom.map { CGFloat(Double(model.project.width) * $0) / scale } ?? fit
-                let h = w / aspect
-                let viewer = picture(w: w, h: h)
-                if w <= geo.size.width + 0.5 && h <= geo.size.height + 0.5 {
-                    viewer.background(MagicAnchor(key: "viewer")).position(x: geo.size.width / 2, y: geo.size.height / 2)
-                } else {
-                    // Zoomed past the space: Magic's glow follows what's in view, not the whole picture.
-                    ScrollView([.horizontal, .vertical]) {
-                        viewer.frame(minWidth: geo.size.width, minHeight: geo.size.height)
-                    }
-                    .scrollIndicators(.visible)
-                    .background(MagicAnchor(key: "viewer"))
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 16)
+        GeometryReader { geo in
+            let viewport = CGSize(width: max(0, geo.size.width - 2 * Self.inset),
+                                  height: max(0, geo.size.height - Self.inset - TransportBar.height))
+            let aspect = model.project.aspect
+            let fit = min(viewport.width, viewport.height * aspect)
+            // At 100%, a project pixel occupies one display pixel.
+            let nativeWidth = CGFloat(max(1, model.project.width)) / displayScale
+            let fitPercent = Double(fit / nativeWidth) * 100
+            let currentZoom = pinchZoom ?? zoom
+            let w = currentZoom.map { nativeWidth * (CGFloat($0) / CGFloat(100)) } ?? fit
+            let h = w / aspect
+            let viewer = picture(w: w, h: h)
 
-            // The bar takes the whole space under the picture, so its controls sit in the middle of it.
-            TransportBar(model: model, clock: model.clock, meters: model.meters, zoom: $zoom)
+            VStack(spacing: 0) {
+                ZStack {
+                    if w <= viewport.width + 0.5 && h <= viewport.height + 0.5 {
+                        viewer.background(MagicAnchor(key: "viewer"))
+                    } else {
+                        // Zoomed past the space: Magic's glow follows the visible part of the picture.
+                        ScrollView([.horizontal, .vertical]) {
+                            viewer.frame(minWidth: viewport.width, minHeight: viewport.height)
+                        }
+                        .defaultScrollAnchor(.center)
+                        .scrollIndicators(.visible)
+                        .background(MagicAnchor(key: "viewer"))
+                    }
+                }
+                .frame(width: viewport.width, height: viewport.height)
+                .contentShape(Rectangle())
+                .simultaneousGesture(pinchGesture(fitPercent: fitPercent))
+                .padding(.horizontal, Self.inset)
+                .padding(.top, Self.inset)
+
+                TransportBar(model: model, clock: model.clock, meters: model.meters,
+                             fitPercent: ViewerZoom.percent(fitPercent),
+                             zoom: Binding(get: { pinchZoom ?? zoom }, set: { zoom = $0 }))
+            }
         }
         .background(model.viewerOnly ? Color.black : Theme.bg)
+    }
+
+    private func pinchGesture(fitPercent: Double) -> some Gesture {
+        MagnifyGesture(minimumScaleDelta: 0.001)
+            .updating($pinchZoom) { value, preview, _ in
+                preview = ViewerZoom.percent((zoom.map(Double.init) ?? fitPercent) * Double(value.magnification))
+            }
+            .onEnded { value in
+                zoom = ViewerZoom.percent((zoom.map(Double.init) ?? fitPercent) * Double(value.magnification))
+            }
     }
 
     @ViewBuilder private func picture(w: CGFloat, h: CGFloat) -> some View {
@@ -367,14 +401,15 @@ private struct MaskHandles: View {
 }
 
 struct TransportBar: View {
+    static let height: CGFloat = 76
+
     @ObservedObject var model: EditorModel
     let clock: Clock
     /// Redraws the times when Show time as changes.
     @ObservedObject private var themes = ThemeStore.shared
     let meters: MeterState
-    @Binding var zoom: Double?
-
-    private static let zooms: [(String, Double?)] = [("Fit", nil), ("25%", 0.25), ("50%", 0.5), ("100%", 1), ("200%", 2)]
+    let fitPercent: Int
+    @Binding var zoom: Int?
 
     var body: some View {
         let fps = model.project.fps
@@ -396,27 +431,7 @@ struct TransportBar: View {
                 .frame(height: 24)
                 .padding(.horizontal, 4)
                 .help("Output level, left and right")
-                Menu {
-                    ForEach(Self.zooms, id: \.0) { item in
-                        Button(item.0) { zoom = item.1 }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(Self.zooms.first { $0.1 == zoom }?.0 ?? "Fit")
-                            .font(.system(size: 11.5, weight: .medium))
-                        Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold))
-                    }
-                    .foregroundStyle(Theme.textDim)
-                    .padding(.horizontal, 8)
-                    .frame(height: 24)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.field))
-                    .contentShape(Rectangle())
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("Viewer zoom")
+                ViewerZoomControl(fitPercent: fitPercent, zoom: $zoom)
                 IconButton(symbol: model.viewerOnly ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                            size: 28, help: model.viewerOnly ? "Exit Full Screen (F or Esc)" : "Full Screen Viewer (F)") {
                     model.toggleViewerFullScreen()
@@ -432,7 +447,61 @@ struct TransportBar: View {
             }
         }
         .padding(.horizontal, 16)
-        .frame(height: 76)
+        .frame(height: Self.height)
+    }
+}
+
+private struct ViewerZoomControl: View {
+    let fitPercent: Int
+    @Binding var zoom: Int?
+    @State private var showingControls = false
+
+    private var percent: Binding<Int> {
+        Binding(get: { zoom ?? fitPercent }, set: { zoom = ViewerZoom.percent(Double($0)) })
+    }
+
+    var body: some View {
+        Button { showingControls.toggle() } label: {
+            HStack(spacing: 4) {
+                Text(zoom.map { "\($0)%" } ?? "Fit")
+                    .font(.system(size: 11.5, weight: .medium))
+                Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold))
+            }
+            .foregroundStyle(Theme.textDim)
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.field))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityLabel("Viewer zoom")
+        .accessibilityValue(zoom.map { "\($0) percent" } ?? "Fit")
+        .help("Viewer zoom (pinch in the viewer to zoom)")
+        .popover(isPresented: $showingControls, arrowEdge: .top) {
+            VStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Slider(value: Binding(get: { Double(percent.wrappedValue) },
+                                          set: { zoom = ViewerZoom.percent($0) }),
+                           in: Double(ViewerZoom.range.lowerBound)...Double(ViewerZoom.range.upperBound), step: 1)
+                        .accessibilityLabel("Zoom")
+                    TextField("Zoom percentage", value: percent, format: .number.grouping(.never))
+                        .labelsHidden()
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 48)
+                    Text("%")
+                }
+                HStack {
+                    Button("Fit") { zoom = nil }
+                    ForEach([25, 50, 100, 200], id: \.self) { preset in
+                        Button("\(preset)%") { zoom = preset }
+                    }
+                }
+                .controlSize(.small)
+            }
+            .frame(width: 248)
+            .padding(12)
+        }
     }
 }
 
